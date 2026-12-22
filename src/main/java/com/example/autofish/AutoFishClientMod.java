@@ -6,6 +6,7 @@ import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
@@ -18,6 +19,7 @@ import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.sounds.SoundEventListener;
 import net.minecraft.client.sounds.WeighedSoundEvents;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.projectile.FishingHook;
 import net.minecraft.world.inventory.ContainerInput;
@@ -30,6 +32,8 @@ import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
@@ -99,6 +103,11 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
     private long castTick;
     private int waterTicks;
     private String lastSound = "-";
+    private final ArrayDeque<String> logLines = new ArrayDeque<>();
+    private double minVy;
+    private boolean prevBiting;
+    private boolean hookGoneLogged;
+    private long lastSpikeTick = -100;
 
     @Override
     public void onInitializeClient() {
@@ -111,6 +120,8 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
                 "AutoFish: Ayarlar", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_H, KeyMapping.Category.MISC));
 
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
+        HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("autofish", "debug_log"),
+                (graphics, deltaTracker) -> renderLog(graphics));
     }
 
     // ---------------------------------------------------------------- tick loop
@@ -144,6 +155,7 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
             case REEL_PENDING -> {
                 if (tick >= dueTick) {
                     if (player.fishing != null) useRod(client, player);
+                    log("ÇEKİLDİ");
                     scheduleCast(config.recastDelayMs);
                 }
             }
@@ -158,36 +170,58 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
 
         if (hook == null || hook.isRemoved()) {
             waterTicks = 0;
-            if (config.debug && tick % 10 == 0) message(player, "[dbg] kanca yok");
+            if (!hookGoneLogged) {
+                log("kanca yok (t=" + sinceCast() + ")");
+                hookGoneLogged = true;
+            }
             if (tick - castTick > CAST_GRACE_TICKS) scheduleCast(config.recastDelayMs);
             return;
         }
+        hookGoneLogged = false;
 
         // Covers both "no bite" and "bobber stuck outside water".
         if (tick - castTick > config.timeoutSeconds * 20L) {
+            log("ZAMAN AŞIMI, olta çekiliyor");
             useRod(client, player);
             scheduleCast(config.recastDelayMs);
             return;
         }
 
-        if (config.debug && tick % 10 == 0) {
-            message(player, "[dbg] su=" + hook.isInWater() + " ısırma=" + isBiting(hook)
-                    + " vy=" + Math.round(hook.getDeltaMovement().y * 100) / 100.0
-                    + " ses=" + lastSound);
+        double vy = hook.getDeltaMovement().y;
+        boolean biting = isBiting(hook);
+        boolean inWater = hook.isInWater();
+        minVy = Math.min(minVy, vy);
+
+        if (inWater && waterTicks == 0) {
+            log("suya girdi " + pos(hook) + " t=" + sinceCast());
+        }
+        if (biting != prevBiting) {
+            log("ısırma " + (biting ? "BAŞLADI" : "BİTTİ") + " t=" + sinceCast() + " vy=" + fmt(vy));
+            prevBiting = biting;
+        }
+        if (vy < -0.08 && tick - lastSpikeTick > 5) {
+            log("vy düştü " + fmt(vy) + " su=" + yn(inWater) + " t=" + sinceCast());
+            lastSpikeTick = tick;
+        }
+        if (tick % 20 == 0) {
+            log("t=" + sinceCast() + " su=" + yn(inWater) + " ısırma=" + yn(biting)
+                    + " vy=" + fmt(vy) + " min=" + fmt(minVy) + " ses=" + lastSound);
+            minVy = 0;
+            lastSound = "-";
         }
 
         // The bite flag the server syncs to the client: works without sound, in every mode.
-        if (isBiting(hook)) {
+        if (biting) {
             onBite("sunucu verisi");
             return;
         }
 
         // Do not reset: a floating bobber can leave the water for a tick while bobbing.
-        if (waterTicks > 0 || hook.isInWater()) waterTicks++;
+        if (waterTicks > 0 || inWater) waterTicks++;
 
         if (config.mode != Mode.SOUND
                 && waterTicks > SETTLE_TICKS
-                && hook.getDeltaMovement().y < -config.motionThreshold) {
+                && vy < -config.motionThreshold) {
             onBite("hareket");
         }
     }
@@ -217,16 +251,17 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
     public void onPlaySound(SoundInstance sound, WeighedSoundEvents soundEvents, float range) {
         if (!enabled || state != State.WAITING) return;
 
-        if (config.debug) {
-            LocalPlayer p = Minecraft.getInstance().player;
-            if (p != null && p.fishing != null) {
-                double ddx = sound.getX() - p.fishing.getX();
-                double ddy = sound.getY() - p.fishing.getY();
-                double ddz = sound.getZ() - p.fishing.getZ();
-                double dist = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
-                if (dist <= 8.0) {
-                    lastSound = sound.getIdentifier().getPath() + "@" + Math.round(dist * 10) / 10.0;
-                }
+        LocalPlayer p = Minecraft.getInstance().player;
+        if (config.debug && p != null && p.fishing != null) {
+            double ddx = sound.getX() - p.fishing.getX();
+            double ddy = sound.getY() - p.fishing.getY();
+            double ddz = sound.getZ() - p.fishing.getZ();
+            double dist = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
+            String path = sound.getIdentifier().getPath();
+            if (dist <= 8.0 && (path.contains("splash") || path.contains("fishing")
+                    || path.contains("bobber") || dist <= config.soundDistance)) {
+                lastSound = path + "@" + fmt(dist);
+                log("ses " + path + " mesafe=" + fmt(dist) + " t=" + sinceCast());
             }
         }
 
@@ -242,8 +277,6 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
         double dz = sound.getZ() - hook.getZ();
         if (dx * dx + dy * dy + dz * dz <= config.soundDistance * config.soundDistance) {
             onBite("ses");
-        } else {
-            message(player, "AutoFish: ses duyuldu ama uzak (" + Math.round(Math.sqrt(dx * dx + dy * dy + dz * dz) * 10) / 10.0 + " blok)");
         }
     }
 
@@ -252,6 +285,7 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
         state = State.REEL_PENDING;
         dueTick = tick + delayTicks(config.reelDelayMs);
         LocalPlayer player = Minecraft.getInstance().player;
+        log("ALGILANDI (" + source + ") t=" + sinceCast());
         if (player != null) message(player, "AutoFish: balık algılandı (" + source + ")");
     }
 
@@ -281,7 +315,7 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
             state = State.CAST_PENDING;
             dueTick = tick + 5;
         }
-        message(player, "AutoFish: AÇIK (v1.2)");
+        message(player, "AutoFish: AÇIK (v1.3)");
     }
 
     private void cast(Minecraft client, LocalPlayer player) {
@@ -296,6 +330,10 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
         useRod(client, player);
         state = State.WAITING;
         castTick = tick;
+        minVy = 0;
+        prevBiting = false;
+        hookGoneLogged = false;
+        log("ATIŞ");
     }
 
     private void scheduleCast(int delayMs) {
@@ -370,6 +408,44 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
         return Math.round(Math.max(0, baseMs + jitter) / 50.0);
     }
 
+    private void log(String line) {
+        if (!config.debug) return;
+        logLines.addLast(line);
+        while (logLines.size() > 15) logLines.removeFirst();
+    }
+
+    private String sinceCast() {
+        return String.format(Locale.ROOT, "%.1fs", (tick - castTick) / 20.0);
+    }
+
+    private static String fmt(double value) {
+        return String.format(Locale.ROOT, "%.2f", value);
+    }
+
+    private static String yn(boolean value) {
+        return value ? "evet" : "hayır";
+    }
+
+    private static String pos(FishingHook hook) {
+        return "(" + Math.round(hook.getX() * 10) / 10.0 + ", " + Math.round(hook.getY() * 10) / 10.0
+                + ", " + Math.round(hook.getZ() * 10) / 10.0 + ")";
+    }
+
+    private void renderLog(GuiGraphicsExtractor graphics) {
+        if (!config.debug || logLines.isEmpty()) return;
+        Minecraft mc = Minecraft.getInstance();
+        int y = mc.getWindow().getGuiScaledHeight() - 130 - logLines.size() * 10;
+        for (String line : logLines) {
+            int color = 0xFFDDDDDD;
+            if (line.startsWith("ALGILANDI")) color = 0xFF55FF55;
+            else if (line.startsWith("ZAMAN") || line.startsWith("kanca yok")) color = 0xFFFF5555;
+            else if (line.startsWith("ısırma") || line.startsWith("vy düştü") || line.startsWith("ses ")) color = 0xFFFFFF55;
+            else if (line.startsWith("ATIŞ") || line.startsWith("ÇEKİLDİ") || line.startsWith("suya")) color = 0xFF55FFFF;
+            graphics.text(mc.font, line, 4, y, color);
+            y += 10;
+        }
+    }
+
     private static void message(LocalPlayer player, String text) {
         player.sendOverlayMessage(Component.literal(text));
     }
@@ -412,7 +488,7 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
         protected void init() {
             int w = 220;
             int x = (width - w) / 2;
-            top = Math.max(18, (height - 196) / 2);
+            top = Math.max(18, (height - 218) / 2);
             int y = top;
 
             addRenderableWidget(Button.builder(modeText(), button -> {
@@ -441,6 +517,11 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
             addRenderableWidget(new IntSlider(x, y += 22, w, 10, 120, 1, draft.timeoutSeconds,
                     v -> "Timeout: " + v + " sn", v -> draft.timeoutSeconds = v));
 
+            addRenderableWidget(Button.builder(debugText(), button -> {
+                draft.debug = !draft.debug;
+                button.setMessage(debugText());
+            }).bounds(x, y += 22, w, 20).build());
+
             addRenderableWidget(Button.builder(Component.literal("Kaydet ve Kapat"), button -> {
                 draft.sanitize();
                 config = draft;
@@ -451,6 +532,10 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
 
         private Component modeText() {
             return Component.literal("Algılama: " + draft.mode.label);
+        }
+
+        private Component debugText() {
+            return Component.literal("Hata ayıklama listesi: " + (draft.debug ? "Açık" : "Kapalı"));
         }
 
         private Component protectionText() {
