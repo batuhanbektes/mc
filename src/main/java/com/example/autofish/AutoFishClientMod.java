@@ -13,6 +13,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.resources.sounds.SoundInstance;
@@ -33,6 +34,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.IntConsumer;
@@ -69,6 +72,12 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
         boolean durabilityProtection = true;
         int minDurability = 5;
         int timeoutSeconds = 35;
+        String customSounds = "block.note_block.pling";
+        double customSoundDistance = 8.0;
+        boolean humanize = true;
+        int missChancePercent = 8;
+        int longPauseChancePercent = 6;
+        int longPauseMaxSeconds = 12;
         boolean debug = true; // shows live status in the action bar; set false in the JSON when done
 
         Config copy() {
@@ -84,6 +93,11 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
             jitterMs = Math.clamp(jitterMs, 0, 500);
             minDurability = Math.clamp(minDurability, 1, 60);
             timeoutSeconds = Math.clamp(timeoutSeconds, 10, 120);
+            if (customSounds == null) customSounds = "";
+            customSoundDistance = Math.clamp(customSoundDistance, 1.0, 32.0);
+            missChancePercent = Math.clamp(missChancePercent, 0, 50);
+            longPauseChancePercent = Math.clamp(longPauseChancePercent, 0, 40);
+            longPauseMaxSeconds = Math.clamp(longPauseMaxSeconds, 3, 60);
         }
     }
 
@@ -250,24 +264,6 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
     @Override
     public void onPlaySound(SoundInstance sound, WeighedSoundEvents soundEvents, float range) {
         if (!enabled || state != State.WAITING) return;
-
-        LocalPlayer p = Minecraft.getInstance().player;
-        if (config.debug && p != null && p.fishing != null) {
-            double ddx = sound.getX() - p.fishing.getX();
-            double ddy = sound.getY() - p.fishing.getY();
-            double ddz = sound.getZ() - p.fishing.getZ();
-            double dist = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
-            String path = sound.getIdentifier().getPath();
-            if (dist <= 8.0 && (path.contains("splash") || path.contains("fishing")
-                    || path.contains("bobber") || dist <= config.soundDistance)) {
-                lastSound = path + "@" + fmt(dist);
-                log("ses " + path + " mesafe=" + fmt(dist) + " t=" + sinceCast());
-            }
-        }
-
-        if (config.mode == Mode.MOTION) return;
-        if (!SPLASH_SOUND.equals(sound.getIdentifier().getPath())) return;
-
         LocalPlayer player = Minecraft.getInstance().player;
         if (player == null || player.fishing == null) return;
 
@@ -275,15 +271,46 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
         double dx = sound.getX() - hook.getX();
         double dy = sound.getY() - hook.getY();
         double dz = sound.getZ() - hook.getZ();
-        if (dx * dx + dy * dy + dz * dz <= config.soundDistance * config.soundDistance) {
-            onBite("ses");
+        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+        Identifier id = sound.getIdentifier();
+        String path = id.getPath();
+        boolean custom = matchesCustomSound(id);
+
+        if (config.debug && (custom || (dist <= 8.0 && (path.contains("splash") || path.contains("fishing")
+                || path.contains("bobber") || dist <= config.soundDistance)))) {
+            lastSound = path + "@" + fmt(dist);
+            log("ses " + path + " mesafe=" + fmt(dist) + " t=" + sinceCast());
         }
+
+        if (config.mode == Mode.MOTION) return;
+        if (SPLASH_SOUND.equals(path) && dist <= config.soundDistance) {
+            onBite("ses");
+        } else if (custom && dist <= config.customSoundDistance) {
+            onBite("özel ses");
+        }
+    }
+
+    private boolean matchesCustomSound(Identifier id) {
+        String full = id.toString();
+        String path = id.getPath();
+        for (String entry : config.customSounds.split(",")) {
+            String name = entry.trim().toLowerCase(Locale.ROOT);
+            if (!name.isEmpty() && (name.equals(path) || name.equals(full))) return true;
+        }
+        return false;
     }
 
     private void onBite(String source) {
         if (state != State.WAITING) return; // sound and motion may both fire
         state = State.REEL_PENDING;
         dueTick = tick + delayTicks(config.reelDelayMs);
+        if (config.humanize && ThreadLocalRandom.current().nextInt(100) < config.missChancePercent) {
+            // Reel after the nibble is over (vanilla nibbles last 1-2 s), like a distracted player.
+            long extraMs = ThreadLocalRandom.current().nextLong(2500, 3501);
+            dueTick += Math.round(extraMs / 50.0);
+            log("KAÇIRMA: geç çekilecek (+" + fmt(extraMs / 1000.0) + "s)");
+        }
         LocalPlayer player = Minecraft.getInstance().player;
         log("ALGILANDI (" + source + ") t=" + sinceCast());
         if (player != null) message(player, "AutoFish: balık algılandı (" + source + ")");
@@ -315,7 +342,7 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
             state = State.CAST_PENDING;
             dueTick = tick + 5;
         }
-        message(player, "AutoFish: AÇIK (v1.3)");
+        message(player, "AutoFish: AÇIK (v1.4)");
     }
 
     private void cast(Minecraft client, LocalPlayer player) {
@@ -339,7 +366,13 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
     private void scheduleCast(int delayMs) {
         state = State.CAST_PENDING;
         waterTicks = 0;
-        dueTick = tick + Math.max(5, delayTicks(delayMs));
+        long ticks = Math.max(5, delayTicks(delayMs));
+        if (config.humanize && ThreadLocalRandom.current().nextInt(100) < config.longPauseChancePercent) {
+            long extraMs = ThreadLocalRandom.current().nextLong(3000, config.longPauseMaxSeconds * 1000L + 1);
+            ticks += Math.round(extraMs / 50.0);
+            log("uzun mola " + fmt(extraMs / 1000.0) + "s");
+        }
+        dueTick = tick + ticks;
     }
 
     private void useRod(Minecraft client, LocalPlayer player) {
@@ -477,8 +510,18 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
     // ---------------------------------------------------------------- GUI
 
     private final class SettingsScreen extends Screen {
+        private static final int WIDGET_W = 160;
+        private static final String[] TABS = {"Algılama", "Zamanlama", "Koruma", "Gerçekçilik"};
+
+        private record Row(int y, List<String> lines) {}
+
         private final Config draft = config.copy(); // ESC discards changes
+        private final List<Row> rows = new ArrayList<>();
+        private int page;
         private int top;
+        private int x0;
+        private int totalW;
+        private int rowY;
 
         SettingsScreen() {
             super(Component.literal("AutoFish Ayarları"));
@@ -486,66 +529,184 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
 
         @Override
         protected void init() {
-            int w = 220;
-            int x = (width - w) / 2;
-            top = Math.max(18, (height - 218) / 2);
-            int y = top;
+            rows.clear();
+            totalW = Math.min(width - 16, 430);
+            x0 = (width - totalW) / 2;
+            top = Math.max(4, (height - 262) / 2);
 
-            addRenderableWidget(Button.builder(modeText(), button -> {
-                draft.mode = Mode.values()[(draft.mode.ordinal() + 1) % Mode.values().length];
-                button.setMessage(modeText());
-            }).bounds(x, y, w, 20).build());
+            int tabW = (totalW - 6) / 4;
+            for (int i = 0; i < TABS.length; i++) {
+                final int index = i;
+                Button tab = Button.builder(Component.literal(TABS[i]), button -> {
+                    page = index;
+                    rebuildWidgets();
+                }).bounds(x0 + i * (tabW + 2), top + 12, tabW, 20).build();
+                tab.active = i != page;
+                addRenderableWidget(tab);
+            }
 
-            addRenderableWidget(new IntSlider(x, y += 22, w, 10, 50, 1,
-                    (int) Math.round(draft.soundDistance * 10),
-                    v -> "Ses mesafesi: " + v / 10.0 + " blok", v -> draft.soundDistance = v / 10.0));
-            addRenderableWidget(new IntSlider(x, y += 22, w, 0, 2000, 50, draft.reelDelayMs,
-                    v -> "Çekme gecikmesi: " + v + " ms", v -> draft.reelDelayMs = v));
-            addRenderableWidget(new IntSlider(x, y += 22, w, 250, 5000, 50, draft.recastDelayMs,
-                    v -> "Tekrar atma: " + v + " ms", v -> draft.recastDelayMs = v));
-            addRenderableWidget(new IntSlider(x, y += 22, w, 0, 500, 50, draft.jitterMs,
-                    v -> "Rastgele sapma: ±" + v + " ms", v -> draft.jitterMs = v));
-
-            y += 22;
-            addRenderableWidget(Button.builder(protectionText(), button -> {
-                draft.durabilityProtection = !draft.durabilityProtection;
-                button.setMessage(protectionText());
-            }).bounds(x, y, 108, 20).build());
-            addRenderableWidget(new IntSlider(x + 112, y, 108, 1, 60, 1, draft.minDurability,
-                    v -> "Sınır: " + v, v -> draft.minDurability = v));
-
-            addRenderableWidget(new IntSlider(x, y += 22, w, 10, 120, 1, draft.timeoutSeconds,
-                    v -> "Timeout: " + v + " sn", v -> draft.timeoutSeconds = v));
-
-            addRenderableWidget(Button.builder(debugText(), button -> {
-                draft.debug = !draft.debug;
-                button.setMessage(debugText());
-            }).bounds(x, y += 22, w, 20).build());
+            rowY = top + 38;
+            switch (page) {
+                case 0 -> pageDetection();
+                case 1 -> pageTiming();
+                case 2 -> pageProtection();
+                default -> pageHuman();
+            }
 
             addRenderableWidget(Button.builder(Component.literal("Kaydet ve Kapat"), button -> {
                 draft.sanitize();
                 config = draft;
                 saveConfig();
                 onClose();
-            }).bounds(x, y + 28, w, 20).build());
+            }).bounds(x0 + (totalW - 200) / 2, rowY + 2, 200, 20).build());
+        }
+
+        private void pageDetection() {
+            int y = row("Balığı neyle anlayacağı. Ses: sunucu sesleri. Hareket: şamandıranın batışı. "
+                    + "Hibrit: ikisi de (önerilir). Sunucunun ısırma verisi her modda ayrıca okunur.");
+            addRenderableWidget(Button.builder(modeText(), button -> {
+                draft.mode = Mode.values()[(draft.mode.ordinal() + 1) % Mode.values().length];
+                button.setMessage(modeText());
+            }).bounds(x0, y, WIDGET_W, 20).build());
+
+            y = row("Normal 'splash' sesinin şamandıraya en fazla bu kadar yakın olması gerekir. "
+                    + "Başka oyuncuların sesine karışmayı önler. Düşük = katı, yüksek = toleranslı.");
+            addRenderableWidget(new IntSlider(x0, y, WIDGET_W, 10, 50, 1,
+                    (int) Math.round(draft.soundDistance * 10),
+                    v -> "Ses mesafesi: " + v / 10.0, v -> draft.soundDistance = v / 10.0));
+
+            y = row("Balık anında sunucunun çaldığı özel sesler, virgülle ayır. Bu sunucuda: "
+                    + "block.note_block.pling. Ses adını hata ayıklama listesinden öğrenebilirsin.");
+            EditBox box = new EditBox(font, x0, y, WIDGET_W, 20, Component.literal("Özel sesler"));
+            box.setMaxLength(200);
+            box.setValue(draft.customSounds);
+            box.setResponder(value -> draft.customSounds = value);
+            addRenderableWidget(box);
+
+            y = row("Özel sesin şamandıradan en fazla kaç blok uzakta çalınabileceği. "
+                    + "Sunucu sesi şamandıraya uzak bir yerde çalıyorsa bu değeri yükselt.");
+            addRenderableWidget(new IntSlider(x0, y, WIDGET_W, 1, 32, 1,
+                    (int) Math.round(draft.customSoundDistance),
+                    v -> "Özel ses mesafesi: " + v, v -> draft.customSoundDistance = v));
+        }
+
+        private void pageTiming() {
+            int y = row("Balık algılandıktan kaç ms sonra olta çekilir. İnsan tepkisi yaklaşık "
+                    + "250-600 ms'dir. Çok uzun olursa balık kaçar.");
+            addRenderableWidget(new IntSlider(x0, y, WIDGET_W, 0, 2000, 50, draft.reelDelayMs,
+                    v -> "Çekme gecikmesi: " + v + " ms", v -> draft.reelDelayMs = v));
+
+            y = row("Oltayı çektikten sonra tekrar atmadan önceki bekleme. En az 250 ms. "
+                    + "İnsan gibi görünmek için 800-1500 ms uygundur.");
+            addRenderableWidget(new IntSlider(x0, y, WIDGET_W, 250, 5000, 50, draft.recastDelayMs,
+                    v -> "Tekrar atma: " + v + " ms", v -> draft.recastDelayMs = v));
+
+            y = row("Tüm gecikmelere her seferinde eklenen veya çıkarılan rastgele fark (±). "
+                    + "Her atışı birbirinden farklı yapar. 0 = hep aynı süre.");
+            addRenderableWidget(new IntSlider(x0, y, WIDGET_W, 0, 500, 50, draft.jitterMs,
+                    v -> "Rastgele sapma: ±" + v + " ms", v -> draft.jitterMs = v));
+
+            y = row("Bu süre içinde balık gelmezse (ya da şamandıra karada sıkışırsa) olta "
+                    + "çekilip yeniden atılır.");
+            addRenderableWidget(new IntSlider(x0, y, WIDGET_W, 10, 120, 1, draft.timeoutSeconds,
+                    v -> "Timeout: " + v + " sn", v -> draft.timeoutSeconds = v));
+        }
+
+        private void pageProtection() {
+            int y = row("Açıkken dayanıklılığı sınırın altına düşen olta kullanılmaz. Başka olta "
+                    + "aranır (el, hotbar, envanter); hiç yoksa mod kendiliğinden durur.");
+            addRenderableWidget(Button.builder(protectionText(), button -> {
+                draft.durabilityProtection = !draft.durabilityProtection;
+                button.setMessage(protectionText());
+            }).bounds(x0, y, WIDGET_W, 20).build());
+
+            y = row("Kalan dayanıklılık bu değere eşit veya daha az olunca olta kullanılmaz. "
+                    + "Oltanın kırılmaması için 5-10 önerilir.");
+            addRenderableWidget(new IntSlider(x0, y, WIDGET_W, 1, 60, 1, draft.minDurability,
+                    v -> "Minimum dayanıklılık: " + v, v -> draft.minDurability = v));
+
+            y = row("Ekranın solunda son 15 olayı (ısırma, ses, vy, atış...) gösterir. "
+                    + "Ayar yaparken aç, işin bitince kapat.");
+            addRenderableWidget(Button.builder(debugText(), button -> {
+                draft.debug = !draft.debug;
+                button.setMessage(debugText());
+            }).bounds(x0, y, WIDGET_W, 20).build());
+        }
+
+        private void pageHuman() {
+            int y = row("Aşağıdaki insan davranışlarını açıp kapatır. Kapalıyken bot her balığı "
+                    + "aynı kusursuz sürede yakalar.");
+            addRenderableWidget(Button.builder(humanText(), button -> {
+                draft.humanize = !draft.humanize;
+                button.setMessage(humanText());
+            }).bounds(x0, y, WIDGET_W, 20).build());
+
+            y = row("Balıkların bu yüzdesi bilerek geç çekilir ve kaçırılır, dikkati dağılan "
+                    + "oyuncu gibi. 0 = hiç kaçırma. Balık verimini düşürür.");
+            addRenderableWidget(new IntSlider(x0, y, WIDGET_W, 0, 50, 1, draft.missChancePercent,
+                    v -> "Balık kaçırma: %" + v, v -> draft.missChancePercent = v));
+
+            y = row("Her atıştan önce bu olasılıkla uzun bir mola verilir, oyalanan oyuncu gibi. "
+                    + "0 = hiç mola yok.");
+            addRenderableWidget(new IntSlider(x0, y, WIDGET_W, 0, 40, 1, draft.longPauseChancePercent,
+                    v -> "Uzun mola şansı: %" + v, v -> draft.longPauseChancePercent = v));
+
+            y = row("Uzun molanın en fazla süresi. Mola süresi 3 sn ile bu değer arasında "
+                    + "rastgele seçilir.");
+            addRenderableWidget(new IntSlider(x0, y, WIDGET_W, 3, 60, 1, draft.longPauseMaxSeconds,
+                    v -> "Uzun mola üst sınırı: " + v + " sn", v -> draft.longPauseMaxSeconds = v));
+        }
+
+        /** Reserves a row, stores the wrapped description to its right and returns the row's y. */
+        private int row(String description) {
+            List<String> lines = wrap(description, totalW - WIDGET_W - 8);
+            int y = rowY;
+            rows.add(new Row(y, lines));
+            rowY += Math.max(24, lines.size() * 9 + 6);
+            return y;
+        }
+
+        private List<String> wrap(String text, int maxWidth) {
+            List<String> out = new ArrayList<>();
+            StringBuilder line = new StringBuilder();
+            for (String word : text.split(" ")) {
+                String candidate = line.isEmpty() ? word : line + " " + word;
+                if (font.width(candidate) > maxWidth && !line.isEmpty()) {
+                    out.add(line.toString());
+                    line = new StringBuilder(word);
+                } else {
+                    line = new StringBuilder(candidate);
+                }
+            }
+            if (!line.isEmpty()) out.add(line.toString());
+            return out;
         }
 
         private Component modeText() {
             return Component.literal("Algılama: " + draft.mode.label);
         }
 
+        private Component protectionText() {
+            return Component.literal("Dayanıklılık koruması: " + (draft.durabilityProtection ? "Açık" : "Kapalı"));
+        }
+
         private Component debugText() {
             return Component.literal("Hata ayıklama listesi: " + (draft.debug ? "Açık" : "Kapalı"));
         }
 
-        private Component protectionText() {
-            return Component.literal("Koruma: " + (draft.durabilityProtection ? "Açık" : "Kapalı"));
+        private Component humanText() {
+            return Component.literal("İnsan gibi davran: " + (draft.humanize ? "Açık" : "Kapalı"));
         }
 
         @Override
         public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
             super.extractRenderState(graphics, mouseX, mouseY, delta);
-            graphics.centeredText(font, title, width / 2, top - 13, 0xFFFFFFFF);
+            graphics.centeredText(font, title, width / 2, top, 0xFFFFFFFF);
+            for (Row row : rows) {
+                for (int i = 0; i < row.lines().size(); i++) {
+                    graphics.text(font, row.lines().get(i), x0 + WIDGET_W + 8, row.y() + 1 + i * 9, 0xFFAAAAAA);
+                }
+            }
         }
 
         @Override
