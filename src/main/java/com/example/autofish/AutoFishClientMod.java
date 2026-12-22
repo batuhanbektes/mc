@@ -26,6 +26,7 @@ import net.minecraft.world.item.ItemStack;
 import org.lwjgl.glfw.GLFW;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -80,6 +81,8 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
             timeoutSeconds = Math.clamp(timeoutSeconds, 10, 120);
         }
     }
+
+    private static final Field BITING_FIELD = findBitingField();
 
     private Config config = new Config();
     private Path configPath;
@@ -164,16 +167,42 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
             return;
         }
 
-        waterTicks = hook.isInWater() ? waterTicks + 1 : 0;
+        // The bite flag the server syncs to the client: works without sound, in every mode.
+        if (isBiting(hook)) {
+            onBite("sunucu verisi");
+            return;
+        }
+
+        // Do not reset: a floating bobber can leave the water for a tick while bobbing.
+        if (waterTicks > 0 || hook.isInWater()) waterTicks++;
 
         if (config.mode != Mode.SOUND
                 && waterTicks > SETTLE_TICKS
                 && hook.getDeltaMovement().y < -config.motionThreshold) {
-            onBite();
+            onBite("hareket");
         }
     }
 
     // ---------------------------------------------------------------- detection
+
+    private static Field findBitingField() {
+        try {
+            Field field = FishingHook.class.getDeclaredField("biting");
+            field.setAccessible(true);
+            return field;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            System.err.println("[AutoFish] Bite flag not available: " + e);
+            return null;
+        }
+    }
+
+    private static boolean isBiting(FishingHook hook) {
+        try {
+            return BITING_FIELD != null && BITING_FIELD.getBoolean(hook);
+        } catch (IllegalAccessException e) {
+            return false;
+        }
+    }
 
     @Override
     public void onPlaySound(SoundInstance sound, WeighedSoundEvents soundEvents, float range) {
@@ -188,14 +217,18 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
         double dy = sound.getY() - hook.getY();
         double dz = sound.getZ() - hook.getZ();
         if (dx * dx + dy * dy + dz * dz <= config.soundDistance * config.soundDistance) {
-            onBite();
+            onBite("ses");
+        } else {
+            message(player, "AutoFish: ses duyuldu ama uzak (" + Math.round(Math.sqrt(dx * dx + dy * dy + dz * dz) * 10) / 10.0 + " blok)");
         }
     }
 
-    private void onBite() {
+    private void onBite(String source) {
         if (state != State.WAITING) return; // sound and motion may both fire
         state = State.REEL_PENDING;
         dueTick = tick + delayTicks(config.reelDelayMs);
+        LocalPlayer player = Minecraft.getInstance().player;
+        if (player != null) message(player, "AutoFish: balık algılandı (" + source + ")");
     }
 
     // ---------------------------------------------------------------- actions
