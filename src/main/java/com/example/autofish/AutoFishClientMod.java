@@ -65,6 +65,7 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
         boolean durabilityProtection = true;
         int minDurability = 5;
         int timeoutSeconds = 35;
+        boolean debug = true; // shows live status in the action bar; set false in the JSON when done
 
         Config copy() {
             return GSON.fromJson(GSON.toJson(this), Config.class);
@@ -97,6 +98,7 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
     private long dueTick;
     private long castTick;
     private int waterTicks;
+    private String lastSound = "-";
 
     @Override
     public void onInitializeClient() {
@@ -156,6 +158,7 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
 
         if (hook == null || hook.isRemoved()) {
             waterTicks = 0;
+            if (config.debug && tick % 10 == 0) message(player, "[dbg] kanca yok");
             if (tick - castTick > CAST_GRACE_TICKS) scheduleCast(config.recastDelayMs);
             return;
         }
@@ -165,6 +168,12 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
             useRod(client, player);
             scheduleCast(config.recastDelayMs);
             return;
+        }
+
+        if (config.debug && tick % 10 == 0) {
+            message(player, "[dbg] su=" + hook.isInWater() + " ısırma=" + isBiting(hook)
+                    + " vy=" + Math.round(hook.getDeltaMovement().y * 100) / 100.0
+                    + " ses=" + lastSound);
         }
 
         // The bite flag the server syncs to the client: works without sound, in every mode.
@@ -206,7 +215,22 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
 
     @Override
     public void onPlaySound(SoundInstance sound, WeighedSoundEvents soundEvents, float range) {
-        if (!enabled || state != State.WAITING || config.mode == Mode.MOTION) return;
+        if (!enabled || state != State.WAITING) return;
+
+        if (config.debug) {
+            LocalPlayer p = Minecraft.getInstance().player;
+            if (p != null && p.fishing != null) {
+                double ddx = sound.getX() - p.fishing.getX();
+                double ddy = sound.getY() - p.fishing.getY();
+                double ddz = sound.getZ() - p.fishing.getZ();
+                double dist = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
+                if (dist <= 8.0) {
+                    lastSound = sound.getIdentifier().getPath() + "@" + Math.round(dist * 10) / 10.0;
+                }
+            }
+        }
+
+        if (config.mode == Mode.MOTION) return;
         if (!SPLASH_SOUND.equals(sound.getIdentifier().getPath())) return;
 
         LocalPlayer player = Minecraft.getInstance().player;
@@ -257,7 +281,7 @@ public class AutoFishClientMod implements ClientModInitializer, SoundEventListen
             state = State.CAST_PENDING;
             dueTick = tick + 5;
         }
-        message(player, "AutoFish: AÇIK");
+        message(player, "AutoFish: AÇIK (v1.2)");
     }
 
     private void cast(Minecraft client, LocalPlayer player) {
